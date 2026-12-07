@@ -182,6 +182,8 @@ def process_prompt_with_cpp(prompt: str) -> str:
     return process.stdout.strip()
 
 # --- Session State Initializations ---
+if "pending_timer_prompt" not in st.session_state:
+    st.session_state.pending_timer_prompt = None
 if "last_prompt" not in st.session_state:
     st.session_state.last_prompt = None
 if "last_response" not in st.session_state:
@@ -220,8 +222,21 @@ with st.form(key="prompt_input_form"):
     submit = st.form_submit_button("🚀 Submit Prompt")
 
 if submit and user_prompt:
-    # Send the prompt straight to the shared C++ queue
-    global_queue.put(user_prompt)
+    st.session_state.pending_timer_prompt = user_prompt
+    st.rerun()
+
+# --- Hidden Backend Timer (2.5 Seconds) ---
+# The timer still runs in the backend exactly as before.
+# Only its visual messages are removed - nothing about it is shown.
+if st.session_state.pending_timer_prompt:
+    active_prompt = st.session_state.pending_timer_prompt
+
+    time.sleep(2.5)
+
+    # Send prompt to the shared C++ queue
+    global_queue.put(active_prompt)
+
+    st.session_state.pending_timer_prompt = None
     st.rerun()
 
 # --- Queue Status Bar ---
