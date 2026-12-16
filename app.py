@@ -6,16 +6,17 @@ import streamlit as st
 from groq import Groq
 
 # --- Streamlit Page Setup ---
-st.set_page_config(page_title="Streaming Text Generator with GPT-OSS-20B", page_icon="⚡")
+st.set_page_config(page_title="Queue vs Stack Text Generator", page_icon="⚡")
 
 MODEL_NAME = "openai/gpt-oss-20b"
 MAX_PROMPT_CHARS = 100       # longest prompt one user may send
-MAX_QUEUE_SIZE = 20          # most prompts allowed to wait at once
-SUBMIT_COOLDOWN = 10         # seconds a user must wait between submits
+MAX_WAITING = 20             # most prompts allowed to wait in one structure
+SUBMIT_COOLDOWN = 3          # seconds a user must wait between submits
 BACKEND_TIMER = 2.5          # hidden backend timer (seconds)
+MAX_PENDING = {"queue": 1, "stack": 5}  # per user, per tab
 
 
-# --- Background worker: owns the queue, processes jobs itself ---
+# --- Background worker: serves the queue tab and stack tab in turns ---
 def process_job(system, job):
     job["status"] = "processing"
     try:
@@ -49,28 +50,33 @@ def process_job(system, job):
 
 def worker_loop(system):
     while True:
-        first = system["queue"].get()
-        batch = [first]
+        # Wait until either structure has a waiting prompt
+        with system["cond"]:
+            while system["queue"].empty() and not system["stack"]:
+                system["cond"].wait()
 
-        # Hidden backend timer: wait 2.5s, collecting every other
-        # prompt that arrives meanwhile into the same batch.
-        # (The timer runs here in the worker, so no page freezes.)
-        deadline = time.time() + BACKEND_TIMER
-        while time.time() < deadline:
-            try:
-                batch.append(system["queue"].get(timeout=max(0.0, deadline - time.time())))
-            except queue.Empty:
-                break
-        while True:  # drain anything else already waiting
-            try:
-                batch.append(system["queue"].get_nowait())
-            except queue.Empty:
-                break
+            has_queue = not system["queue"].empty()
+            has_stack = bool(system["stack"])
 
-        # The Python queue is FIFO: batch is already in arrival
-        # order (first in, first out). Process one by one.
-        for job in batch:
-            process_job(system, job)
+            # If both tabs have waiting prompts, serve them in turns
+            if has_queue and has_stack:
+                source = system["turn"]
+                system["turn"] = "stack" if source == "queue" else "queue"
+            elif has_queue:
+                source = "queue"
+            else:
+                source = "stack"
+
+            if source == "queue":
+                job = system["queue"].get_nowait()  # FIFO: oldest first
+            else:
+                job = system["stack"].pop()         # LIFO: newest first
+
+        # Hidden backend timer (runs in the worker, no page freezes)
+        time.sleep(BACKEND_TIMER)
+
+        process_job(system, job)
+        if source == "queue":
             system["queue"].task_done()
 
         # Forget finished jobs older than 1 hour (memory cleanup)
@@ -86,9 +92,12 @@ def worker_loop(system):
 @st.cache_resource
 def get_global_system():
     system = {
-        "queue": queue.Queue(),          # the one and only queue
-        "jobs": {},                      # job_id -> job dict
+        "queue": queue.Queue(),   # QUEUE tab: first in, first out
+        "stack": [],              # STACK tab: list as stack, last in, first out
+        "jobs": {},               # job_id -> job dict
         "lock": threading.Lock(),
+        "cond": threading.Condition(),
+        "turn": "queue",          # whose turn when both tabs are waiting
         "api_key": None,
     }
     worker = threading.Thread(target=worker_loop, args=(system,), daemon=True)
@@ -110,51 +119,63 @@ if "session_id" not in st.session_state:
     st.session_state.session_id = uuid.uuid4().hex
 if "my_job_ids" not in st.session_state:
     st.session_state.my_job_ids = []
-if "history_stack" not in st.session_state:
-    # STACK of finished answers (last in, first out).
-    # append() = push, pop() = remove top, [-1] = peek top.
-    st.session_state.history_stack = []
+if "answers" not in st.session_state:
+    st.session_state.answers = {"queue": [], "stack": []}
 if "recorded_ids" not in st.session_state:
     st.session_state.recorded_ids = set()
 if "last_submit_at" not in st.session_state:
     st.session_state.last_submit_at = 0.0
 
 # --- UI Interface ---
-st.title("⚡ Streaming Text Generator (`openai/gpt-oss-20b`)")
-st.write("Prompts wait in a **queue** (first in, first out), finished answers are kept on a **stack** (last in, first out), and answers are processed using **Groq API** with streaming text output limited to **1000 tokens**.")
+st.title("⚡ Queue vs Stack Text Generator (`openai/gpt-oss-20b`)")
+st.write("Two tabs, two data structures. **Queue tab:** first in, first out. **Stack tab:** last in, first out. Answers come from **Groq API** with streaming, limited to **1000 tokens**.")
 
 # Sidebar status
 st.sidebar.success("🔒 API Key loaded securely from Secrets")
 st.sidebar.info(f"**Model:** `{MODEL_NAME}`\n\n**Max Token Limit:** `1000 tokens`")
 
-# Input Form
-with st.form(key="prompt_input_form"):
-    user_prompt = st.text_area(
-        "Enter your Prompt / Query:",
-        placeholder="e.g. Explain quantum computing in simple terms.",
-        height=120,
-        max_chars=MAX_PROMPT_CHARS,
-    )
-    submit = st.form_submit_button("Submit Prompt")
 
-if submit:
+def waiting_count(source):
+    if source == "queue":
+        return system["queue"].qsize()
+    with system["cond"]:
+        return len(system["stack"])
+
+
+def submit_area(source):
+    """Prompt form + checks + putting the job into queue or stack."""
+    with st.form(key=f"{source}_form"):
+        user_prompt = st.text_area(
+            "Enter your Prompt / Query:",
+            placeholder="e.g. Explain quantum computing in simple terms.",
+            height=100,
+            max_chars=MAX_PROMPT_CHARS,
+            key=f"{source}_prompt",
+        )
+        submit = st.form_submit_button("Submit Prompt")
+
+    if not submit:
+        return
+
     prompt = (user_prompt or "").strip()
     my_jobs = [system["jobs"].get(jid) for jid in st.session_state.my_job_ids]
-    my_pending = [j for j in my_jobs if j and j["status"] in ("waiting", "processing")]
+    my_pending = [j for j in my_jobs
+                  if j and j["source"] == source and j["status"] in ("waiting", "processing")]
 
     if not prompt:
         st.warning("Please write a prompt first.")
-    elif my_pending:
-        st.warning("Your previous prompt is still in the queue. Please wait for its answer.")
+    elif len(my_pending) >= MAX_PENDING[source]:
+        st.warning(f"You already have {len(my_pending)} prompt(s) waiting in this tab. Please wait.")
     elif time.time() - st.session_state.last_submit_at < SUBMIT_COOLDOWN:
         wait = int(SUBMIT_COOLDOWN - (time.time() - st.session_state.last_submit_at)) + 1
         st.warning(f"Please wait {wait} seconds before submitting again.")
-    elif system["queue"].qsize() >= MAX_QUEUE_SIZE:
-        st.warning("The queue is full right now. Please try again in a minute.")
+    elif waiting_count(source) >= MAX_WAITING:
+        st.warning("This structure is full right now. Please try again in a minute.")
     else:
         job = {
             "id": uuid.uuid4().hex,
             "owner": st.session_state.session_id,
+            "source": source,          # "queue" tab or "stack" tab
             "prompt": prompt,
             "status": "waiting",
             "response": "",
@@ -164,33 +185,42 @@ if submit:
         }
         with system["lock"]:
             system["jobs"][job["id"]] = job
-        system["queue"].put(job)
+        with system["cond"]:
+            if source == "queue":
+                system["queue"].put(job)    # join the back of the line
+            else:
+                system["stack"].append(job)  # PUSH onto the stack
+            system["cond"].notify()          # wake the worker
         st.session_state.my_job_ids.append(job["id"])
         st.session_state.last_submit_at = time.time()
         st.rerun()
 
 
-# --- Live status + my answers (auto-refreshes every second) ---
-@st.fragment(run_every=1)
-def live_area():
+def render_live(source):
+    """Status, my waiting/processing jobs, and my answers for one tab."""
     with system["lock"]:
         all_jobs = list(system["jobs"].values())
-    waiting = [j for j in all_jobs if j["status"] == "waiting"]
-    processing = [j for j in all_jobs if j["status"] == "processing"]
+    waiting = [j for j in all_jobs if j["source"] == source and j["status"] == "waiting"]
+    processing = [j for j in all_jobs if j["source"] == source and j["status"] == "processing"]
 
+    name = "Queue" if source == "queue" else "Stack"
     if processing:
-        st.warning(f"⏳ **Status:** Processing text generation... Requests waiting in queue: **{len(waiting)}**")
+        st.warning(f"⏳ **{name} status:** Processing... Waiting in {name.lower()}: **{len(waiting)}**")
     else:
-        st.info(f"🟢 **Status:** System idle. Requests waiting in queue: **{len(waiting)}**")
+        st.info(f"🟢 **{name} status:** Idle. Waiting in {name.lower()}: **{len(waiting)}**")
 
-    # My current job (waiting / processing) with live partial answer
     for job_id in st.session_state.my_job_ids:
         job = system["jobs"].get(job_id)
-        if job is None:
+        if job is None or job["source"] != source:
             continue
         if job["status"] == "waiting":
-            ahead = sum(1 for j in waiting if j["created_at"] < job["created_at"])
-            st.write(f"🕐 Your prompt is in the queue. Prompts ahead of you: **{ahead}**")
+            if source == "queue":
+                # FIFO: older prompts are ahead of you
+                ahead = sum(1 for j in waiting if j["created_at"] < job["created_at"])
+            else:
+                # LIFO: newer prompts are ahead of you (they pop first)
+                ahead = sum(1 for j in waiting if j["created_at"] > job["created_at"])
+            st.write(f"🕐 Your prompt is waiting. Prompts ahead of you: **{ahead}**")
             st.write(f"**Prompt:** `{job['prompt']}`")
         elif job["status"] == "processing":
             st.markdown("### 💬 Generated Response")
@@ -198,28 +228,15 @@ def live_area():
             st.markdown(job["response"] or "⚡ Streaming response...")
         elif job["status"] in ("done", "error") and job_id not in st.session_state.recorded_ids:
             st.session_state.recorded_ids.add(job_id)
-            # PUSH the finished answer onto the history stack
-            st.session_state.history_stack.append({
+            st.session_state.answers[source].append({
                 "prompt": job["prompt"],
                 "response": job["response"],
                 "error": job["error"],
             })
 
-    # --- History STACK (last in, first out) ---
-    stack = st.session_state.history_stack
-    if stack:
+    for item in reversed(st.session_state.answers[source]):
         st.divider()
-        st.markdown("### 🥞 Answer History Stack (Last In, First Out)")
-        st.write(f"Stack size: **{len(stack)}** · Top of stack: `{stack[-1]['prompt']}`")
-        if st.button("⬆ Pop top answer off the stack"):
-            stack.pop()  # POP: remove the newest answer
-            st.rerun(scope="fragment")
-
-    # Show the stack from top to bottom (newest first)
-    for index, item in enumerate(reversed(stack)):
-        st.divider()
-        label = "### 💬 Response (TOP of stack)" if index == 0 else "### 💬 Response"
-        st.markdown(label)
+        st.markdown("### 💬 Response")
         st.write(f"**Prompt:** `{item['prompt']}`")
         if item["error"]:
             st.error(item["error"])
@@ -227,4 +244,25 @@ def live_area():
             st.markdown(item["response"])
 
 
-live_area()
+@st.fragment(run_every=1)
+def queue_live():
+    render_live("queue")
+
+
+@st.fragment(run_every=1)
+def stack_live():
+    render_live("stack")
+
+
+# --- The two tabs ---
+tab_queue, tab_stack = st.tabs(["📥 Queue (FIFO)", "🥞 Stack (LIFO)"])
+
+with tab_queue:
+    st.write("**Queue — first in, first out.** Like a line at a shop: whoever submitted first is answered first. You can have 1 prompt waiting here.")
+    submit_area("queue")
+    queue_live()
+
+with tab_stack:
+    st.write("**Stack — last in, first out.** Like plates: the newest prompt is answered first, older ones wait below. You can push up to 5 prompts here — submit a few quickly and watch the last one get answered first.")
+    submit_area("stack")
+    stack_live()
