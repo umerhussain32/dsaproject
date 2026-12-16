@@ -50,21 +50,25 @@ def process_job(system, job):
 
 def worker_loop(system):
     while True:
-        # Wait until either structure has a waiting prompt
+        # Wait for work. Queue jobs are always ready. Stack jobs
+        # are HELD on the stack until the user presses the
+        # "Process stack" button (stack_open) - this way pushes
+        # pile up at human typing speed and LIFO is clearly seen.
         with system["cond"]:
-            while system["queue"].empty() and not system["stack"]:
+            while system["queue"].empty() and not system["stack_open"]:
                 system["cond"].wait()
 
-        # Hidden backend timer BEFORE taking the job: prompts keep
-        # arriving during these 2.5 seconds and pile up in their
-        # structure. This is what makes the stack behave like a
-        # stack - if the worker grabbed instantly, the stack would
-        # never hold more than one prompt and would look like a queue.
+        # Hidden backend timer before taking the job
         time.sleep(BACKEND_TIMER)
 
         with system["cond"]:
             has_queue = not system["queue"].empty()
-            has_stack = bool(system["stack"])
+            has_stack = bool(system["stack"]) and system["stack_open"]
+
+            if not has_queue and not has_stack:
+                # Stack was opened but is now empty: close it again
+                system["stack_open"] = False
+                continue
 
             # If both tabs have waiting prompts, serve them in turns
             if has_queue and has_stack:
@@ -103,6 +107,7 @@ def get_global_system():
         "lock": threading.Lock(),
         "cond": threading.Condition(),
         "turn": "queue",          # whose turn when both tabs are waiting
+        "stack_open": False,      # stack jobs held until Process button
         "api_key": None,
     }
     worker = threading.Thread(target=worker_loop, args=(system,), daemon=True)
@@ -214,17 +219,31 @@ def render_live(source):
     else:
         st.info(f"🟢 **{name} status:** Idle. Waiting in {name.lower()}: **{len(waiting)}**")
 
+    if source == "stack":
+        # Show my prompts sitting on the stack, top first
+        my_waiting = [j for j in waiting
+                      if j["owner"] == st.session_state.session_id]
+        my_waiting.sort(key=lambda j: j["created_at"], reverse=True)
+        if my_waiting:
+            st.markdown("**Your stack (top = answered first):**")
+            for index, job in enumerate(my_waiting):
+                tag = "⬆ TOP" if index == 0 else f"   {index + 1}"
+                st.write(f"{tag} · `{job['prompt']}`")
+            if system["stack_open"]:
+                st.write("▶ Processing the stack, newest first...")
+            elif st.button("▶ Process stack now (pop newest first)"):
+                with system["cond"]:
+                    system["stack_open"] = True
+                    system["cond"].notify()
+                st.rerun(scope="fragment")
+
     for job_id in st.session_state.my_job_ids:
         job = system["jobs"].get(job_id)
         if job is None or job["source"] != source:
             continue
-        if job["status"] == "waiting":
-            if source == "queue":
-                # FIFO: older prompts are ahead of you
-                ahead = sum(1 for j in waiting if j["created_at"] < job["created_at"])
-            else:
-                # LIFO: newer prompts are ahead of you (they pop first)
-                ahead = sum(1 for j in waiting if j["created_at"] > job["created_at"])
+        if job["status"] == "waiting" and source == "queue":
+            # FIFO: older prompts are ahead of you
+            ahead = sum(1 for j in waiting if j["created_at"] < job["created_at"])
             st.write(f"🕐 Your prompt is waiting. Prompts ahead of you: **{ahead}**")
             st.write(f"**Prompt:** `{job['prompt']}`")
         elif job["status"] == "processing":
@@ -274,6 +293,6 @@ with tab_queue:
     queue_live()
 
 with tab_stack:
-    st.write("**Stack — last in, first out.** Like plates: the newest prompt is answered first, older ones wait below. You can push up to 5 prompts here — submit a few quickly and watch the last one get answered first.")
+    st.write("**Stack — last in, first out.** Like plates: push up to 5 prompts, they wait on the stack. Then press **Process stack now** — the newest prompt is answered first, the oldest last.")
     submit_area("stack")
     stack_live()
