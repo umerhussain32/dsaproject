@@ -9,7 +9,7 @@ from groq import Groq
 st.set_page_config(page_title="Streaming Text Generator with GPT-OSS-20B", page_icon="⚡")
 
 MODEL_NAME = "openai/gpt-oss-20b"
-MAX_PROMPT_CHARS = 2000      # longest prompt one user may send
+MAX_PROMPT_CHARS = 100       # longest prompt one user may send
 MAX_QUEUE_SIZE = 20          # most prompts allowed to wait at once
 SUBMIT_COOLDOWN = 10         # seconds a user must wait between submits
 BACKEND_TIMER = 2.5          # hidden backend timer (seconds)
