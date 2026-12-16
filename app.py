@@ -1,6 +1,3 @@
-import os
-import subprocess
-import stat
 import threading
 import queue
 import time
@@ -9,95 +6,13 @@ import streamlit as st
 from groq import Groq
 
 # --- Streamlit Page Setup ---
-st.set_page_config(page_title="Streaming C++ Queue with GPT-OSS-20B", page_icon="⚡")
+st.set_page_config(page_title="Streaming Text Generator with GPT-OSS-20B", page_icon="⚡")
 
 MODEL_NAME = "openai/gpt-oss-20b"
 MAX_PROMPT_CHARS = 2000      # longest prompt one user may send
 MAX_QUEUE_SIZE = 20          # most prompts allowed to wait at once
 SUBMIT_COOLDOWN = 10         # seconds a user must wait between submits
 BACKEND_TIMER = 2.5          # hidden backend timer (seconds)
-
-# Paths for C++ compilation
-CPP_SOURCE = "cpp_queue.cpp"
-CPP_EXEC = "./cpp_queue.exe" if os.name == "nt" else "./cpp_queue"
-
-
-# --- C++ queue protocol (length-prefixed, multi-line safe) ---
-def encode_batch(jobs):
-    """jobs: list of (id, prompt). Returns bytes for the C++ program."""
-    parts = [f"{len(jobs)}\n".encode()]
-    for job_id, prompt in jobs:
-        for field in (job_id, prompt):
-            data = field.encode("utf-8")
-            parts.append(f"{len(data)}\n".encode())
-            parts.append(data)
-            parts.append(b"\n")
-    return b"".join(parts)
-
-
-def decode_batch(data):
-    """Parse the C++ program output back into [(id, prompt), ...]."""
-    pos = 0
-
-    def read_field():
-        nonlocal pos
-        end = data.index(b"\n", pos)
-        length = int(data[pos:end])
-        pos = end + 1
-        field = data[pos:pos + length].decode("utf-8")
-        pos += length + 1  # skip the trailing newline
-        return field
-
-    end = data.index(b"\n", pos)
-    count = int(data[pos:end])
-    pos = end + 1
-    return [(read_field(), read_field()) for _ in range(count)]
-
-
-def cpp_queue_order(jobs):
-    """Send the whole waiting batch through the C++ std::queue.
-
-    Returns the job ids in FIFO order (first in, first out).
-    """
-    process = subprocess.run(
-        [CPP_EXEC],
-        input=encode_batch(jobs),
-        capture_output=True,
-        timeout=15,
-    )
-    if process.returncode != 0:
-        raise RuntimeError("C++ queue program failed")
-    ordered = decode_batch(process.stdout)
-    if sorted(job_id for job_id, _ in ordered) != sorted(job_id for job_id, _ in jobs):
-        raise RuntimeError("C++ queue returned wrong jobs")
-    return [job_id for job_id, _ in ordered]
-
-
-# --- Automatic C++ Compilation (once, under a lock, atomic) ---
-def compile_cpp():
-    """Compile cpp_queue.cpp if the binary is missing or stale.
-
-    Returns (ok, error_text). Compiles to a temp file first and
-    renames it, so two visitors can never corrupt the binary.
-    """
-    if not os.path.exists(CPP_SOURCE):
-        return False, f"Source file `{CPP_SOURCE}` missing from repository."
-    if os.path.exists(CPP_EXEC) and os.path.getmtime(CPP_EXEC) >= os.path.getmtime(CPP_SOURCE):
-        return True, ""
-
-    tmp_exec = CPP_EXEC + ".tmp"
-    compile_res = subprocess.run(
-        ["g++", "-O2", CPP_SOURCE, "-o", tmp_exec],
-        capture_output=True,
-        text=True,
-    )
-    if compile_res.returncode != 0:
-        return False, compile_res.stderr
-    if os.name != "nt":
-        st_mode = os.stat(tmp_exec).st_mode
-        os.chmod(tmp_exec, st_mode | stat.S_IEXEC)
-    os.replace(tmp_exec, CPP_EXEC)
-    return True, ""
 
 
 # --- Background worker: owns the queue, processes jobs itself ---
@@ -152,16 +67,9 @@ def worker_loop(system):
             except queue.Empty:
                 break
 
-        # The C++ std::queue decides the FIFO processing order
-        # for the whole batch.
-        try:
-            ordered_ids = cpp_queue_order([(job["id"], job["prompt"]) for job in batch])
-            by_id = {job["id"]: job for job in batch}
-            ordered = [by_id[job_id] for job_id in ordered_ids]
-        except Exception:
-            ordered = batch  # fallback: arrival order
-
-        for job in ordered:
+        # The Python queue is FIFO: batch is already in arrival
+        # order (first in, first out). Process one by one.
+        for job in batch:
             process_job(system, job)
             system["queue"].task_done()
 
@@ -178,12 +86,9 @@ def worker_loop(system):
 @st.cache_resource
 def get_global_system():
     system = {
-        "queue": queue.Queue(),
+        "queue": queue.Queue(),          # the one and only queue
         "jobs": {},                      # job_id -> job dict
         "lock": threading.Lock(),
-        "compile_lock": threading.Lock(),
-        "compiled": None,                # None = not tried yet
-        "compile_error": "",
         "api_key": None,
     }
     worker = threading.Thread(target=worker_loop, args=(system,), daemon=True)
@@ -192,16 +97,6 @@ def get_global_system():
 
 
 system = get_global_system()
-
-# Compile the C++ queue once (locked, so no race between visitors)
-with system["compile_lock"]:
-    if system["compiled"] is None:
-        ok, error_text = compile_cpp()
-        system["compiled"] = ok
-        system["compile_error"] = error_text
-if not system["compiled"]:
-    st.error(f"Compilation Error:\n{system['compile_error']}")
-    st.stop()
 
 # --- Retrieve Groq API Key from Streamlit Secrets ---
 if "GROQ_API_KEY" in st.secrets:
@@ -224,7 +119,7 @@ if "last_submit_at" not in st.session_state:
 
 # --- UI Interface ---
 st.title("⚡ Streaming Text Generator (`openai/gpt-oss-20b`)")
-st.write("Prompts wait in a **C++ `std::queue`** (first in, first out) and are processed using **Groq API** with streaming text output limited to **1000 tokens**.")
+st.write("Prompts wait in a **queue** (first in, first out) and are processed using **Groq API** with streaming text output limited to **1000 tokens**.")
 
 # Sidebar status
 st.sidebar.success("🔒 API Key loaded securely from Secrets")
