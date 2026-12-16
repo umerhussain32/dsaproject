@@ -13,6 +13,7 @@ MAX_PROMPT_CHARS = 100       # longest prompt one user may send
 MAX_WAITING = 20             # most prompts allowed to wait in one structure
 SUBMIT_COOLDOWN = 1          # seconds a user must wait between submits
 BACKEND_TIMER = 2.5          # hidden backend timer (seconds)
+STACK_QUIET = 3.5            # stack auto-pops after this many quiet seconds
 MAX_PENDING = {"queue": 1, "stack": 5}  # per user, per tab
 
 
@@ -50,24 +51,38 @@ def process_job(system, job):
 
 def worker_loop(system):
     while True:
-        # Wait for work. Queue jobs are always ready. Stack jobs
-        # are HELD on the stack until the user presses the
-        # "Process stack" button (stack_open) - this way pushes
-        # pile up at human typing speed and LIFO is clearly seen.
+        # Wait for ready work. Queue jobs are always ready.
+        # Stack jobs become ready automatically once no new prompt
+        # has been pushed for STACK_QUIET seconds - the collect
+        # window lets pushes pile up at human typing speed, then
+        # the stack drains newest-first (LIFO) on its own.
         with system["cond"]:
-            while system["queue"].empty() and not system["stack_open"]:
-                system["cond"].wait()
+            while True:
+                has_queue = not system["queue"].empty()
+                stack_ready = bool(system["stack"]) and (
+                    system["stack_draining"]
+                    or time.time() - system["stack_last_push"] >= STACK_QUIET
+                )
+                if has_queue or stack_ready:
+                    break
+                if system["stack"]:
+                    # Wake up when the quiet window ends
+                    timeout = STACK_QUIET - (time.time() - system["stack_last_push"])
+                    system["cond"].wait(timeout=max(0.05, timeout))
+                else:
+                    system["cond"].wait()
 
         # Hidden backend timer before taking the job
         time.sleep(BACKEND_TIMER)
 
         with system["cond"]:
             has_queue = not system["queue"].empty()
-            has_stack = bool(system["stack"]) and system["stack_open"]
+            has_stack = bool(system["stack"]) and (
+                system["stack_draining"]
+                or time.time() - system["stack_last_push"] >= STACK_QUIET
+            )
 
             if not has_queue and not has_stack:
-                # Stack was opened but is now empty: close it again
-                system["stack_open"] = False
                 continue
 
             # If both tabs have waiting prompts, serve them in turns
@@ -83,6 +98,9 @@ def worker_loop(system):
                 job = system["queue"].get_nowait()  # FIFO: oldest first
             else:
                 job = system["stack"].pop()         # LIFO: newest first
+                # Keep draining the rest of this batch without
+                # another quiet wait; stop when stack is empty
+                system["stack_draining"] = bool(system["stack"])
 
         process_job(system, job)
         if source == "queue":
@@ -107,7 +125,8 @@ def get_global_system():
         "lock": threading.Lock(),
         "cond": threading.Condition(),
         "turn": "queue",          # whose turn when both tabs are waiting
-        "stack_open": False,      # stack jobs held until Process button
+        "stack_last_push": 0.0,   # when the last stack prompt was pushed
+        "stack_draining": False,  # True while a stack batch auto-pops
         "api_key": None,
     }
     worker = threading.Thread(target=worker_loop, args=(system,), daemon=True)
@@ -200,6 +219,7 @@ def submit_area(source):
                 system["queue"].put(job)    # join the back of the line
             else:
                 system["stack"].append(job)  # PUSH onto the stack
+                system["stack_last_push"] = time.time()
             system["cond"].notify()          # wake the worker
         st.session_state.my_job_ids.append(job["id"])
         st.session_state.last_submit_at = time.time()
@@ -229,13 +249,10 @@ def render_live(source):
             for index, job in enumerate(my_waiting):
                 tag = "⬆ TOP" if index == 0 else f"   {index + 1}"
                 st.write(f"{tag} · `{job['prompt']}`")
-            if system["stack_open"]:
-                st.write("▶ Processing the stack, newest first...")
-            elif st.button("▶ Process stack now (pop newest first)"):
-                with system["cond"]:
-                    system["stack_open"] = True
-                    system["cond"].notify()
-                st.rerun(scope="fragment")
+            if system["stack_draining"]:
+                st.write("▶ Auto-popping the stack, newest first...")
+            else:
+                st.write("⏳ Collecting pushes... auto-pops newest first a few seconds after your last push.")
 
     for job_id in st.session_state.my_job_ids:
         job = system["jobs"].get(job_id)
@@ -293,6 +310,6 @@ with tab_queue:
     queue_live()
 
 with tab_stack:
-    st.write("**Stack — last in, first out.** Like plates: push up to 5 prompts, they wait on the stack. Then press **Process stack now** — the newest prompt is answered first, the oldest last.")
+    st.write("**Stack — last in, first out.** Like plates: push up to 5 prompts one after another. A few seconds after your last push, the stack auto-pops — newest prompt answered first, oldest last.")
     submit_area("stack")
     stack_live()
