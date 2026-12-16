@@ -11,7 +11,7 @@ st.set_page_config(page_title="Queue vs Stack Text Generator", page_icon="⚡")
 MODEL_NAME = "openai/gpt-oss-20b"
 MAX_PROMPT_CHARS = 100       # longest prompt one user may send
 MAX_WAITING = 20             # most prompts allowed to wait in one structure
-SUBMIT_COOLDOWN = 3          # seconds a user must wait between submits
+SUBMIT_COOLDOWN = 1          # seconds a user must wait between submits
 BACKEND_TIMER = 2.5          # hidden backend timer (seconds)
 MAX_PENDING = {"queue": 1, "stack": 5}  # per user, per tab
 
@@ -55,6 +55,14 @@ def worker_loop(system):
             while system["queue"].empty() and not system["stack"]:
                 system["cond"].wait()
 
+        # Hidden backend timer BEFORE taking the job: prompts keep
+        # arriving during these 2.5 seconds and pile up in their
+        # structure. This is what makes the stack behave like a
+        # stack - if the worker grabbed instantly, the stack would
+        # never hold more than one prompt and would look like a queue.
+        time.sleep(BACKEND_TIMER)
+
+        with system["cond"]:
             has_queue = not system["queue"].empty()
             has_stack = bool(system["stack"])
 
@@ -71,9 +79,6 @@ def worker_loop(system):
                 job = system["queue"].get_nowait()  # FIFO: oldest first
             else:
                 job = system["stack"].pop()         # LIFO: newest first
-
-        # Hidden backend timer (runs in the worker, no page freezes)
-        time.sleep(BACKEND_TIMER)
 
         process_job(system, job)
         if source == "queue":
@@ -232,9 +237,15 @@ def render_live(source):
                 "prompt": job["prompt"],
                 "response": job["response"],
                 "error": job["error"],
+                "finished_at": job["finished_at"] or 0,
             })
 
-    for item in reversed(st.session_state.answers[source]):
+    # Answers in the true order they were processed (first finished
+    # on top) - so queue tab shows oldest first, stack tab shows
+    # newest-pushed first.
+    ordered_answers = sorted(st.session_state.answers[source],
+                             key=lambda item: item["finished_at"])
+    for item in ordered_answers:
         st.divider()
         st.markdown("### 💬 Response")
         st.write(f"**Prompt:** `{item['prompt']}`")
