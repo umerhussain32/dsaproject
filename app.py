@@ -110,8 +110,10 @@ if "session_id" not in st.session_state:
     st.session_state.session_id = uuid.uuid4().hex
 if "my_job_ids" not in st.session_state:
     st.session_state.my_job_ids = []
-if "history" not in st.session_state:
-    st.session_state.history = []        # finished {prompt, response, error}
+if "history_stack" not in st.session_state:
+    # STACK of finished answers (last in, first out).
+    # append() = push, pop() = remove top, [-1] = peek top.
+    st.session_state.history_stack = []
 if "recorded_ids" not in st.session_state:
     st.session_state.recorded_ids = set()
 if "last_submit_at" not in st.session_state:
@@ -119,7 +121,7 @@ if "last_submit_at" not in st.session_state:
 
 # --- UI Interface ---
 st.title("⚡ Streaming Text Generator (`openai/gpt-oss-20b`)")
-st.write("Prompts wait in a **queue** (first in, first out) and are processed using **Groq API** with streaming text output limited to **1000 tokens**.")
+st.write("Prompts wait in a **queue** (first in, first out), finished answers are kept on a **stack** (last in, first out), and answers are processed using **Groq API** with streaming text output limited to **1000 tokens**.")
 
 # Sidebar status
 st.sidebar.success("🔒 API Key loaded securely from Secrets")
@@ -196,16 +198,28 @@ def live_area():
             st.markdown(job["response"] or "⚡ Streaming response...")
         elif job["status"] in ("done", "error") and job_id not in st.session_state.recorded_ids:
             st.session_state.recorded_ids.add(job_id)
-            st.session_state.history.append({
+            # PUSH the finished answer onto the history stack
+            st.session_state.history_stack.append({
                 "prompt": job["prompt"],
                 "response": job["response"],
                 "error": job["error"],
             })
 
-    # My finished answers (history, newest first)
-    for item in reversed(st.session_state.history):
+    # --- History STACK (last in, first out) ---
+    stack = st.session_state.history_stack
+    if stack:
         st.divider()
-        st.markdown("### 💬 Response")
+        st.markdown("### 🥞 Answer History Stack (Last In, First Out)")
+        st.write(f"Stack size: **{len(stack)}** · Top of stack: `{stack[-1]['prompt']}`")
+        if st.button("⬆ Pop top answer off the stack"):
+            stack.pop()  # POP: remove the newest answer
+            st.rerun(scope="fragment")
+
+    # Show the stack from top to bottom (newest first)
+    for index, item in enumerate(reversed(stack)):
+        st.divider()
+        label = "### 💬 Response (TOP of stack)" if index == 0 else "### 💬 Response"
+        st.markdown(label)
         st.write(f"**Prompt:** `{item['prompt']}`")
         if item["error"]:
             st.error(item["error"])
